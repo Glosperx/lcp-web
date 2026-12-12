@@ -1,0 +1,5 @@
+# Build context of docker/Dockerfile.cuda and docker/Dockerfile.cpu: they copy only the
+# requirement files, so nothing else (.env, .git, bench/, artifacts/) is sent to the builder.
+*
+!docker/requirements.cpu.txt
+!docker/requirements.server.txt

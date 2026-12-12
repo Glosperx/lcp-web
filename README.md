@@ -61,11 +61,18 @@ Wikipedia and are distributed under CC BY-SA 4.0 (see `bench/texts/README.md`).
 
 ## Running locally
 
-Running the system requires an NVIDIA GPU with at least 8 GB of memory and Docker with GPU support.
-The commands below assume a bash shell (Git Bash on Windows).
+Running the system requires an NVIDIA GPU with at least 8 GB of memory, a driver that supports
+CUDA 12.6 (version 560 or newer, or a 535/550 datacenter driver) and Docker with GPU support
+(NVIDIA Container Toolkit). The commands below assume a bash shell (Git Bash on Windows).
+
+The image is published on the GitHub container registry as `ghcr.io/glosperx/lcp-web`, so nothing
+has to be compiled. It contains native code for Turing, Ampere and Hopper GPUs (RTX 20xx to 40xx,
+T4, A10, A100, L4, H100); on newer GPUs the driver compiles the kernels on first start, which takes
+a few minutes. The models are not in the image: the two `run_cuda.sh` commands download them once
+into Docker volumes.
 
 ```bash
-docker build -f docker/Dockerfile.cuda -t lcp-web:cuda .
+docker compose pull                                              # the image (2.2 GB)
 HF_ONLINE=1 docker/run_cuda.sh python scripts/fetch_models.py    # Gemma GGUF (7 GB), tokenizer, encoders
 HF_ONLINE=1 docker/run_cuda.sh python -m lcp.segment --prepare   # stanza models
 cp .env.example .env
@@ -74,6 +81,9 @@ docker compose up -d
 
 The interface is then served at http://localhost:8000. Loading the models takes about a minute,
 during which `/api/health` returns 503.
+
+To build the image yourself instead of pulling it, run `docker compose build` (`docker/Dockerfile.cuda`,
+about 40 minutes, most of it compiling llama.cpp).
 
 The model occupies about 7.4 GB of GPU memory. On Windows, if other applications leave too little
 free memory, the driver moves part of the model into system memory and analysis becomes two to

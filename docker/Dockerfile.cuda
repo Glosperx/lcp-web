@@ -1,13 +1,23 @@
-# Stage 7 on the PC: a working CUDA image to time inference in Docker with the RTX 2070 SUPER
-# (Turing, sm_75), linux/amd64. Same Python environment as docker/Dockerfile.cpu; the encoders of
-# signal A stay on the CPU (torch CPU build, ~1 s per text), only llama.cpp uses the GPU.
+# The CUDA image of the API, linux/amd64, published as ghcr.io/glosperx/lcp-web so that nobody has
+# to build it. Same Python environment as docker/Dockerfile.cpu; the encoders of signal A stay on
+# the CPU (torch CPU build, ~1 s per text), only llama.cpp uses the GPU.
 #
-# Nothing is baked in except the Python environment. At run time (docker/run_cuda.sh) the repo is
-# mounted at /app, the named volume lcp-hf at /hf/hub (Hugging Face cache: GGUF, Gemma tokenizer,
-# encoders, stanza zips) and the named volume lcp-stanza at /stanza for the unpacked stanza models.
+# Portable: llama.cpp carries native CUDA code for sm_75 (T4, RTX 20xx), sm_80 (A100, A30, and by
+# binary compatibility sm_86/sm_89: RTX 30xx/40xx, A10, L4) and sm_90 (H100), plus PTX for
+# compute_90, which the driver compiles on first use for newer cards (Blackwell). Its CPU backend is
+# built in every x86 variant (GGML_CPU_ALL_VARIANTS) and the best one the processor supports is
+# loaded at run time, so the image does not depend on the CPU of the machine that built it.
 #
-#   docker build -f docker/Dockerfile.cuda -t lcp-web:cuda .
-FROM --platform=linux/amd64 nvidia/cuda:12.6.3-devel-ubuntu24.04
+# Nothing is baked in except the Python environment. At run time (docker-compose.yml,
+# docker/run_cuda.sh) the repo is mounted at /app, the named volume lcp-hf at /hf/hub (Hugging Face
+# cache: GGUF, Gemma tokenizer, encoders, stanza zips) and the named volume lcp-stanza at /stanza
+# for the unpacked stanza models.
+#
+#   docker build -f docker/Dockerfile.cuda -t ghcr.io/glosperx/lcp-web:cuda-1 .
+
+# ---------------------------------------------------------------------------------------------
+# build: the toolkit image, where llama.cpp is compiled
+FROM --platform=linux/amd64 nvidia/cuda:12.6.3-devel-ubuntu24.04 AS build
 
 # Python 3.11 as in python:3.11-slim (Ubuntu 24.04 ships 3.12), from the deadsnakes PPA.
 ENV DEBIAN_FRONTEND=noninteractive
@@ -26,26 +36,101 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
 COPY docker/requirements.cpu.txt /tmp/requirements.cpu.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.cpu.txt
 
-# llama.cpp with CUDA for sm_75 only, plus the CPU kernels of the build machine (AVX2 on the
-# Ryzen 7 3700X) for the layers that stay on the CPU. Few parallel jobs: nvcc needs a lot of
-# memory per job and the VM has 12 GB.
-RUN CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=ON" \
-    CMAKE_BUILD_PARALLEL_LEVEL=6 \
-    pip install --no-cache-dir --no-binary llama-cpp-python llama-cpp-python==0.3.37
+# llama.cpp. GGML_BACKEND_DL builds CUDA and the CPU variants as modules that llama_backend_init()
+# loads from GGML_BACKEND_DIR; without a GPU the CUDA module cannot load and is skipped. The
+# multimodal library is not used (LLAVA_BUILD=OFF). Few parallel jobs: nvcc needs 1-2 GB per job
+# and the Docker VM has 12 GB, shared with the running site.
+ENV LLAMA_LIB=/opt/venv/lib/python3.11/site-packages/llama_cpp/lib
+RUN CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;90-real;90-virtual \
+        -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+        -DGGML_BACKEND_DIR=${LLAMA_LIB} -DLLAVA_BUILD=OFF" \
+    CMAKE_BUILD_PARALLEL_LEVEL=4 \
+    pip install -v --no-cache-dir --no-binary llama-cpp-python llama-cpp-python==0.3.37
 
-# Without --gpus (x86 CPU reference) there is no libcuda.so.1 in the container and llama.cpp,
-# linked against it, would not load. run_cuda.sh with GPU=0 puts this directory on
-# LD_LIBRARY_PATH: the toolkit's driver stub, whose cuInit fails, so llama.cpp finds no device.
-RUN mkdir -p /opt/cuda-stub \
- && ln -s /usr/local/cuda/lib64/stubs/libcuda.so /opt/cuda-stub/libcuda.so.1
+# The wheel puts every library three times in llama_cpp/lib (copies, not links) and llama.cpp's own
+# install rules a fourth set, with headers, under site-packages/lib and include, which nothing
+# loads. With four CUDA targets libggml-cuda.so is large, so the extra set goes and the identical
+# copies become symlinks. Then the gate: native code for exactly the targets above.
+RUN cd /opt/venv/lib/python3.11/site-packages \
+ && rm -rf lib/libggml* lib/libllama* lib/libmtmd* lib/cmake lib/pkgconfig \
+           include/ggml* include/gguf* include/llama* include/mtmd* \
+ && (rmdir lib include 2>/dev/null || true) \
+ && python - <<'EOF'
+import hashlib, os
+d = os.environ["LLAMA_LIB"]
+groups = {}
+for f in sorted(os.listdir(d)):
+    p = os.path.join(d, f)
+    if os.path.isfile(p) and not os.path.islink(p):
+        groups.setdefault(hashlib.sha256(open(p, "rb").read()).hexdigest(), []).append(f)
+for files in groups.values():
+    keep = max(files, key=len)                    # libX.so.1.0.0 over libX.so.1 and libX.so
+    for f in files:
+        if f != keep:
+            os.remove(os.path.join(d, f))
+            os.symlink(keep, os.path.join(d, f))
+            print(f"{f} -> {keep}")
+EOF
+RUN ls -la "$LLAMA_LIB" && du -sh "$LLAMA_LIB" \
+ && elf="$(cuobjdump --list-elf "$LLAMA_LIB/libggml-cuda.so" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ')" \
+ && ptx="$(cuobjdump --list-ptx "$LLAMA_LIB/libggml-cuda.so" | grep -o 'sm_[0-9]*' | sort -u | tr '\n' ' ')" \
+ && echo "cubin: $elf / ptx: $ptx" \
+ && [ "$elf" = "sm_75 sm_80 sm_90 " ] && [ "$ptx" = "sm_90 " ]
 
 # Stage 4: the API. Last, so the layers above stay cached.
 COPY docker/requirements.server.txt /tmp/requirements.server.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.server.txt
 
-ENV PYTHONPATH=/app/lcp_model:/app \
+# ---------------------------------------------------------------------------------------------
+# The published image: the CUDA runtime (no compiler), Python 3.11 and the venv from build.
+FROM --platform=linux/amd64 nvidia/cuda:12.6.3-runtime-ubuntu24.04
+
+LABEL org.opencontainers.image.source="https://github.com/Glosperx/lcp-web" \
+      org.opencontainers.image.description="lcp-web API: lexical complexity of words in a text (llama.cpp on CUDA)"
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends software-properties-common \
+ && add-apt-repository -y ppa:deadsnakes/ppa \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends python3.11 libgomp1 \
+ && apt-get purge -y --auto-remove software-properties-common \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /opt/venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH \
+    PYTHONPATH=/app/lcp_model:/app \
     PYTHONUNBUFFERED=1 \
     HF_HUB_CACHE=/hf/hub \
     HF_HUB_OFFLINE=1 \
     STANZA_RESOURCES_DIR=/stanza
+
+# Gate: every library resolves (libcuda.so.1 comes from the driver at run time; the CPU variant
+# modules have no RPATH, but libggml-base is already loaded by soname when they are opened, hence
+# LD_LIBRARY_PATH for ldd only), the packages import, and llama.cpp loads its CPU backend in the
+# variant this processor supports.
+RUN cd /opt/venv/lib/python3.11/site-packages/llama_cpp/lib \
+ && missing="$(LD_LIBRARY_PATH="$PWD" ldd ./*.so | grep 'not found' | grep -v 'libcuda.so.1' || true)" \
+ && { [ -z "$missing" ] || { echo "$missing"; exit 1; }; } \
+ && python - <<'EOF'
+import ctypes, glob, os
+import torch, transformers, stanza, sklearn, MeCab, wordfreq, fastapi, uvicorn, llama_cpp
+d = os.path.join(os.path.dirname(llama_cpp.__file__), "lib")
+cpu = sorted(os.path.basename(p) for p in glob.glob(d + "/libggml-cpu-*.so"))
+print(len(cpu), "CPU variants:", " ".join(cpu))
+assert len(cpu) >= 10 and os.path.exists(d + "/libggml-cuda.so"), os.listdir(d)
+llama_cpp.llama_backend_init()
+lib = llama_cpp.llama_cpp._lib
+lib.ggml_backend_reg_count.restype = ctypes.c_size_t
+lib.ggml_backend_reg_get.argtypes = [ctypes.c_size_t]
+lib.ggml_backend_reg_get.restype = ctypes.c_void_p
+lib.ggml_backend_reg_name.argtypes = [ctypes.c_void_p]
+lib.ggml_backend_reg_name.restype = ctypes.c_char_p
+regs = [lib.ggml_backend_reg_name(lib.ggml_backend_reg_get(i)).decode()
+        for i in range(lib.ggml_backend_reg_count())]
+loaded = sorted({os.path.basename(l.split()[-1]) for l in open("/proc/self/maps") if "libggml-cpu-" in l})
+print("backends:", regs, "CPU variant loaded:", loaded)
+assert "CPU" in regs and len(loaded) == 1
+EOF
+
 WORKDIR /app

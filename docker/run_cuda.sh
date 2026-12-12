@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs a command in the stage 7 CUDA image (lcp-web:cuda) on the PC, for example:
+# Runs a command in the CUDA image (ghcr.io/glosperx/lcp-web, as in docker-compose.yml; docker run
+# pulls it the first time; LCP_IMAGE= picks another), for example:
 #   docker/run_cuda.sh python scripts/fit_gpu_layers.py
 #   GPU=0 docker/run_cuda.sh python scripts/bench_cpu.py --skip-a ...     # x86 CPU only
 #   HF_ONLINE=1 docker/run_cuda.sh hf download ...                       # downloads
@@ -12,7 +13,9 @@
 # (../lcp-paper, override with PAPER=), when it exists. Its symlinks are replaced there by copies,
 # since Git for Windows checks them out as text files.
 # GPU=0 runs without --gpus: the container sees no GPU at all, so llama.cpp cannot move work to it
-# even with n_gpu_layers=0; the CUDA driver stub stands in for libcuda.so.1 (see Dockerfile.cuda).
+# even with n_gpu_layers=0. The image loads its CUDA backend as a module and skips it when there is
+# no libcuda.so.1; the stub directory on LD_LIBRARY_PATH is for the older lcp-web:cuda image, which
+# linked CUDA in and needed the toolkit's driver stub there.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1          # Git Bash on Windows: leave /app, /hf/hub as they are
 REPO="$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))"
@@ -40,4 +43,4 @@ exec docker run --rm $TTY "${ARGS[@]}" \
   -v "$REPO":/app \
   -v lcp-hf:/hf/hub:$HF_MODE \
   -v lcp-stanza:/stanza \
-  "${LCP_IMAGE:-lcp-web:cuda}" "$@"
+  "${LCP_IMAGE:-ghcr.io/glosperx/lcp-web:cuda-1}" "$@"

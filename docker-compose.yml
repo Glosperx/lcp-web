@@ -6,14 +6,18 @@
 #   docker compose stop                  stop; stays stopped after a reboot until the next up -d
 #   scripts\site_start.cmd / site_stop.cmd   the same with checks (VRAM, health, Funnel), double-click
 #
-# Secrets and settings in .env (gitignored; see .env.example). The image is the stage 7 CUDA image
-# (docker/Dockerfile.cuda); code and artifacts come from this repo, mounted at /app, and the models
+# Secrets and settings in .env (gitignored; see .env.example). The image is pulled from the GitHub
+# container registry (`docker compose pull`), or built from docker/Dockerfile.cuda with
+# `docker compose build`; code and artifacts come from this repo, mounted at /app, and the models
 # from the Docker volumes lcp-hf (Hugging Face cache) and lcp-stanza, as with docker/run_cuda.sh.
 name: lcp-web
 
 services:
   api:
-    image: lcp-web:cuda
+    image: ghcr.io/glosperx/lcp-web:cuda-1
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cuda
     command: ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
     restart: unless-stopped
     ports:
