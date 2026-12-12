@@ -83,6 +83,7 @@ const I18N = {
       `${v.busy ? `; serverul mai lucrează la ${roN(v.busy, "text", "texte")}` : ""}. Poți opri oricând.`,
     sec: v => `${v.n} s`, min: v => `${v.n} min`,
     stQueued: v => `Ești la coadă (locul ${v.n}); analiza pornește când se eliberează un loc…`,
+    stLoad: v => `Se încarcă modelul (serverul era în repaus) · cam ${v.est} s · ${v.s} s`,
     stStart: "Se pregătește textul…",
     stRun: v => `Se analizează · ${v.pct}% · ${v.s} s`,
     stSlow: " · serverul merge mai încet acum",
@@ -143,6 +144,7 @@ const I18N = {
       `${v.busy ? `; the server is also working on ${enN(v.busy, "other text", "other texts")}` : ""}. You can stop it at any time.`,
     sec: v => `${v.n} s`, min: v => `${v.n} min`,
     stQueued: v => `You are in the queue (place ${v.n}); the analysis starts when a slot frees up…`,
+    stLoad: v => `Loading the model (the server was idle) · about ${v.est} s · ${v.s} s`,
     stStart: "Preparing the text…",
     stRun: v => `Analysing · ${v.pct}% · ${v.s} s`,
     stSlow: " · the server is slower right now",
@@ -291,6 +293,21 @@ async function checkHealth() {
   }
   return HEALTH;
 }
+async function warmUp() {
+  // POST /api/warm: the server loads the model onto the GPU if it is idle (it frees it after some
+  // idle minutes) and answers as /api/health. Called once the page has its languages and while
+  // someone uses it (keepWarm), so the model is usually ready by the time a text is sent.
+  try {
+    const r = await fetch(API + "/api/warm", {method: "POST", headers: {"Content-Type": SIMPLE},
+                                              body: JSON.stringify(CODE ? {code: CODE} : {}),
+                                              cache: "no-store"});
+    if (!r.ok) return HEALTH;          // 401/429: loadLanguages handles the code
+    HEALTH = {http: r.status, ...(await r.json().catch(() => ({})))};
+  } catch (e) {
+    HEALTH = null;
+  }
+  return HEALTH;
+}
 function watchHealth() {
   // While the server loads its models (503), ask again every 8 s; then load the languages.
   clearTimeout(healthTimer);
@@ -313,15 +330,16 @@ function noteSlow() {
 }
 // Keep the connection warm. Through Tailscale Funnel a new connection can take 5-20 s (TLS through
 // a slow relay), a request on an open one ~1.5 s. While someone uses the page (visible, touched in
-// the last ACTIVE_MS), a small /api/health every WARM_MS keeps the browser's connection to the
-// server open, so "Analizează" goes out on it at once; it also keeps the slow banner current.
+// the last ACTIVE_MS), a small /api/warm every WARM_MS keeps the browser's connection to the
+// server open, so "Analizează" goes out on it at once, keeps the model loaded on the GPU, and
+// keeps the slow banner current.
 const WARM_MS = 25000, ACTIVE_MS = 10 * 60 * 1000;
 let lastActive = Date.now();
 for (const e of ["pointerdown", "keydown", "input", "wheel", "touchstart"])
   addEventListener(e, () => { lastActive = Date.now(); }, {capture: true, passive: true});
 async function keepWarm() {
   if (RUN || document.visibilityState !== "visible" || Date.now() - lastActive > ACTIVE_MS) return;
-  const h = await checkHealth();
+  const h = INFO_FRESH ? await warmUp() : await checkHealth();
   if (h && h.status === "ok") noteSlow();
 }
 setInterval(keepWarm, WARM_MS);
@@ -368,6 +386,7 @@ async function loadLanguages() {
   hideBanner("bnDown");
   hideBanner("bnLoading");
   showApp();
+  warmUp().then(noteSlow);
 }
 let CODE_WAS_SAVED = !!CODE;
 function forgetCode() { CODE = ""; store.del("lcp_code"); }
@@ -528,6 +547,7 @@ $("go").addEventListener("click", () => { if (RUN) RUN.ctrl.abort(); else analyz
 function estimate(n, l) {
   let s = n / 1000 * (l.est_s_per_1000_chars || 25);
   if (HEALTH && HEALTH.slow) s *= 2;
+  if (HEALTH && HEALTH.gpu && HEALTH.gpu !== "ready") s += HEALTH.gpu_load_s || 45;  // model loads first
   if (s < 60) return t("sec", {n: Math.max(5, Math.round(s / 5) * 5)});
   return t("min", {n: Math.round(s / 60)});
 }
@@ -824,7 +844,8 @@ async function readStream(r, onEvent) {
 function runStatus() {
   if (!RUN || RUN.queued) return;
   const s = Math.round((performance.now() - RUN.t0) / 1000);
-  if (!RUN.started) { setStatus("stStart", null, ""); }
+  if (RUN.loading) { setStatus("stLoad", {est: RUN.loading, s}, ""); }
+  else if (!RUN.started) { setStatus("stStart", null, ""); }
   else {
     setStatus("stRun", {pct: Math.round(100 * RES.upto / Math.max(1, RES.text.length)), s});
   }
@@ -842,7 +863,7 @@ async function analyze() {
     checkHealth().then(() => { noteSlow(); runStatus(); });
   }
   RUN = {ctrl: new AbortController(), t0: performance.now(), started: false, queued: false,
-         finished: false};
+         loading: 0, finished: false};
   const run = RUN;
   setBusyButton();
   beginOutput(text, l.code);
@@ -873,7 +894,8 @@ async function analyze() {
           setStatus("stQueued", {n: ev.position});
           return;
         case "ping": return;
-        case "paragraphs": run.queued = false; run.started = true; onParagraphs(ev); break;
+        case "loading": run.queued = false; run.loading = ev.est_s || 45; break;   // the model loads first
+        case "paragraphs": run.queued = false; run.loading = 0; run.started = true; onParagraphs(ev); break;
         case "sentences": onSentences(ev); break;
         case "sentence": onSentence(ev); break;
         case "done":

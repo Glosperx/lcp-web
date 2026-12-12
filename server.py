@@ -5,15 +5,20 @@
                         language the length above which the frontend asks for confirmation
                         (warn_chars: 2000, 700 for Japanese, which has ~3 times more content words
                         per character) with an estimate of the time per 1000 characters
-  GET  /api/health      "loading" while the models load (~70 s), then "ok" with the active and
-                        waiting texts and the GPU's speed: "tok_s" from a fixed probe (3 readings
-                        without KV reuse, at start and after every PROBE_IDLE_S idle seconds) and
-                        "slow" when it is below SLOW_TOK_S (the model partly paged into shared
-                        memory by Windows; ~1000 tokens/s is normal on the RTX 2070 SUPER),
-                        plus "last_text_tok_s" of the last finished text (HEAD too, for uptime
-                        monitors)
+  GET  /api/health      "loading" (503) while the CPU models load (~45 s), then "ok" with the active
+                        and waiting texts, "gpu" ("idle": Gemma not loaded, "loading", "ready"),
+                        "gpu_load_s" (how long the last load of Gemma took, an estimate before the
+                        first) and, while it is loaded, the GPU's speed: "tok_s" from a fixed
+                        probe (3 readings without KV reuse, after each load and after every
+                        PROBE_IDLE_S idle seconds) and "slow" when it is below SLOW_TOK_S (the
+                        model partly paged into shared memory by Windows; ~1000 tokens/s is normal
+                        on the RTX 2070 SUPER), plus "last_text_tok_s" of the last finished text
+                        (HEAD too, for uptime monitors). Never loads anything.
+  POST /api/warm        the page, when it opens and while someone uses it: loads Gemma if it is not
+                        loaded and keeps it loaded; answers as /api/health
   POST /api/analyze     {"lang": "en", "text": "..."} -> application/x-ndjson, one JSON object per
-                        line: optionally {"type": "queued", "position": n}, then "paragraphs", per
+                        line: optionally {"type": "queued", "position": n}, {"type": "loading",
+                        "est_s": s} when Gemma has to be loaded first, then "paragraphs", per
                         paragraph "sentences" (its sentence spans) and one "sentence" per finished
                         sentence (its words with offsets and "kind": content words with level,
                         score 0-1, lemma, Zipf frequency, A, B; "function" words as level 1
@@ -32,6 +37,12 @@ logged. Static files (stage 5) are served from static/ when it exists. A request
 MAX_BODY (256 KiB; 20000 characters take at most ~240 KB of JSON) gets 413 before it is read. If
 the models fail to load, the process exits, so that Docker's restart policy starts it again.
 
+The GPU is left free while nobody uses the site: Gemma (~7.4 GB on the GPU) is loaded when the
+page opens (/api/warm) or a text arrives, and freed after LCP_GPU_IDLE_S seconds (600) without
+texts or warm calls; a text that arrives meanwhile waits for the load (~15-45 s) and gets a
+"loading" event first. The encoders, stanza and the tokenizers stay in memory (CPU).
+LCP_GPU_IDLE_S=0 loads Gemma at start and keeps it, as before.
+
 Access: with LCP_ACCESS_CODE set, /api/languages and /api/analyze need the header X-Access-Code
 (/api/analyze also takes it as "code" in the JSON body, so the page's POST needs no preflight);
 10 wrong codes from one address in 10 minutes block it for the rest of the window. /api/health
@@ -44,7 +55,7 @@ Environment: LCP_STANZA_KEEP (stanza pipelines kept in memory, least recently us
 0 = all nine; the container then uses ~4.2 GB after loading, ~7.4 GB after some use),
 LCP_ACTIVE_MAX (6), LCP_QUEUE_MAX (16),
 LCP_PER_IP_MAX (2), LCP_ACCESS_CODE, LCP_CORS_ORIGINS, LCP_CORS_REGEX, LCP_PROBE_IDLE_S (600),
-LCP_SLOW_TOK_S (700).
+LCP_SLOW_TOK_S (700), LCP_GPU_IDLE_S (600).
 """
 import asyncio
 import collections
@@ -74,6 +85,8 @@ PING_S = 15.0
 MAX_BODY = 256 * 1024
 PROBE_IDLE_S = float(os.environ.get("LCP_PROBE_IDLE_S", "600"))
 SLOW_TOK_S = float(os.environ.get("LCP_SLOW_TOK_S", "700"))
+GPU_IDLE_S = float(os.environ.get("LCP_GPU_IDLE_S", "600"))
+GPU_LOAD_EST_S = 45.0                          # shown before the first load is measured
 CORS_ORIGINS = [o.strip() for o in os.environ.get(
     "LCP_CORS_ORIGINS", "https://lcp-web-static.vercel.app,https://lcp.tail6e4ef5.ts.net,"
     "http://localhost:8000,http://127.0.0.1:8000"
@@ -91,10 +104,15 @@ class Job:
         self.cancel = threading.Event()
 
 
+WARM = object()                                # in the job queue: load Gemma, no text
+
+
 class Worker:
     """The single thread that runs the pipeline. Up to ACTIVE_MAX texts are active at once and
     take turns one step at a time (a paragraph's segmentation or one sentence), so a short text
-    sent while a long one runs is done in about its own time; further texts wait in a queue."""
+    sent while a long one runs is done in about its own time; further texts wait in a queue.
+    The same thread loads Gemma when it is needed and frees it after GPU_IDLE_S idle seconds
+    (llama.cpp is used from this thread only)."""
 
     def __init__(self):
         self.pipeline = None
@@ -103,8 +121,63 @@ class Worker:
         self.active = 0
         self.waiting = 0
         self.last_text_tok_s = None
+        self.gpu = "idle"                          # idle / loading / ready
+        self.gpu_load_s = GPU_LOAD_EST_S
+        self.last_used = time.time()               # last text or warm call
+        self.warm_pending = False
         self.lock = threading.Lock()
         threading.Thread(target=self._run, name="lcp-worker", daemon=True).start()
+
+    def warm(self):
+        """From /api/warm: an open page keeps Gemma loaded, and loads it if the GPU is idle."""
+        self.last_used = time.time()
+        with self.lock:
+            if self.gpu != "idle" or self.warm_pending:
+                return
+            self.warm_pending = True
+        self.jobs.put(WARM)
+
+    def _ensure_gpu(self, job=None):
+        if self.pipeline.gpu_loaded:
+            return
+        self.gpu = "loading"
+        if job is not None:
+            job.events.put({"type": "loading", "est_s": round(self.gpu_load_s)})
+        try:
+            secs = self.pipeline.load_gpu()
+        except Exception:                            # noqa: BLE001
+            log.exception("loading Gemma failed; exiting so that the container restarts")
+            logging.shutdown()
+            os._exit(1)
+        self.gpu_load_s = secs
+        self.gpu = "ready"
+        log.warning("Gemma loaded in %.1fs (%s), %.0f tokens/s in the speed probe", secs,
+                    {k: round(self.pipeline.load_seconds[k], 1) for k in ("gemma", "probe")},
+                    self.pipeline.speed["tok_s"])
+        if self.pipeline.speed["tok_s"] < SLOW_TOK_S:
+            log.warning("GPU slow: %.0f tokens/s in the speed probe (model partly in shared GPU "
+                        "memory?)", self.pipeline.speed["tok_s"])
+
+    def _idle_timeout(self):
+        """Seconds the idle worker may wait for a text before it has something to do (free
+        Gemma, or measure the GPU's speed again); None while Gemma is not loaded."""
+        if not self.pipeline.gpu_loaded:
+            return None
+        due = max(self.pipeline.speed["at"], self.last_used) + PROBE_IDLE_S
+        if GPU_IDLE_S > 0:
+            due = min(due, self.last_used + GPU_IDLE_S)
+        return max(0.05, due - time.time())
+
+    def _idle(self):
+        if not self.pipeline.gpu_loaded:
+            return
+        now = time.time()
+        if GPU_IDLE_S > 0 and now - self.last_used >= GPU_IDLE_S:
+            self.pipeline.unload_gpu()
+            self.gpu = "idle"
+            log.warning("Gemma unloaded after %.0fs without texts", now - self.last_used)
+        elif now - max(self.pipeline.speed["at"], self.last_used) >= PROBE_IDLE_S:
+            self._probe()
 
     def _probe(self):
         try:
@@ -119,6 +192,7 @@ class Worker:
         if ev is not None:
             job.events.put(ev)
         job.events.put(None)
+        self.last_used = time.time()
         with self.lock:
             self.active -= 1
 
@@ -126,7 +200,8 @@ class Worker:
         try:
             self.pipeline = Pipeline(
                 stanza_keep=int(os.environ.get("LCP_STANZA_KEEP", "0")),
-                preload_stanza=os.environ.get("LCP_PRELOAD_STANZA", "1") == "1")
+                preload_stanza=os.environ.get("LCP_PRELOAD_STANZA", "1") == "1",
+                lazy_gpu=GPU_IDLE_S > 0)
             log.warning("models loaded in %.1fs %s", self.pipeline.load_seconds["total"],
                         {k: round(v, 1) for k, v in self.pipeline.load_seconds.items()})
         except Exception as e:                       # noqa: BLE001
@@ -135,26 +210,38 @@ class Worker:
             log.exception("loading the models failed; exiting so that the container restarts")
             logging.shutdown()
             os._exit(1)
-        if self.pipeline.speed["tok_s"] < SLOW_TOK_S:
-            log.warning("GPU slow: %.0f tokens/s in the speed probe (model partly in shared GPU "
-                        "memory?)", self.pipeline.speed["tok_s"])
+        if self.pipeline.gpu_loaded:                 # LCP_GPU_IDLE_S=0: loaded at start
+            self.gpu = "ready"
+            self.gpu_load_s = self.pipeline.load_seconds["gemma"]
+            if self.pipeline.speed["tok_s"] < SLOW_TOK_S:
+                log.warning("GPU slow: %.0f tokens/s in the speed probe (model partly in shared "
+                            "GPU memory?)", self.pipeline.speed["tok_s"])
+        self.last_used = time.time()
         turn = collections.deque()
 
         def admit(block, room=ACTIVE_MAX):
-            # Admit waiting texts while fewer than `room` are in `turn` (block only when nothing is
-            # running; after PROBE_IDLE_S idle seconds the GPU's speed is measured again).
+            # Admit waiting texts while fewer than `room` are in `turn`. Block only when nothing
+            # is running; then, while Gemma is loaded, wake up to free it after GPU_IDLE_S idle
+            # seconds or to measure the GPU's speed again after PROBE_IDLE_S (_idle).
             while len(turn) < room:
                 wait = block and not turn
                 try:
-                    job = self.jobs.get(block=wait, timeout=PROBE_IDLE_S if wait else None)
+                    job = self.jobs.get(block=wait, timeout=self._idle_timeout() if wait else None)
                 except queue.Empty:
                     if wait:
-                        self._probe()
+                        self._idle()
                         continue
                     return
+                if job is WARM:
+                    with self.lock:
+                        self.warm_pending = False
+                    self._ensure_gpu()
+                    continue
                 with self.lock:
                     self.waiting -= 1
                     self.active += 1
+                self._ensure_gpu(job)
+                self.last_used = time.time()
                 job.gen = self.pipeline.analyze(job.lang, job.text, job.cancel)
                 job.t0 = time.perf_counter()
                 turn.append(job)
@@ -354,11 +441,28 @@ def health():
         return JSONResponse({"status": "error"}, status_code=500)
     if W.pipeline is None:
         return JSONResponse({"status": "loading"}, status_code=503)
-    sp = W.pipeline.speed
-    return {"status": "ok", "active": W.active, "waiting": W.waiting,
-            "access_code": bool(ACCESS_CODE), "tok_s": round(sp["tok_s"]),
-            "slow": sp["tok_s"] < SLOW_TOK_S, "probe_age_s": round(time.time() - sp["at"]),
+    sp = W.pipeline.speed if W.gpu == "ready" else None   # a speed only for the loaded model
+    return {"status": "ok", "gpu": W.gpu, "gpu_load_s": round(W.gpu_load_s),
+            "active": W.active, "waiting": W.waiting, "access_code": bool(ACCESS_CODE),
+            "tok_s": round(sp["tok_s"]) if sp else None,
+            "slow": bool(sp and sp["tok_s"] < SLOW_TOK_S),
+            "probe_age_s": round(time.time() - sp["at"]) if sp else None,
             "last_text_tok_s": None if W.last_text_tok_s is None else round(W.last_text_tok_s)}
+
+
+class WarmIn(BaseModel):
+    code: str = ""
+
+
+@app.post("/api/warm")
+async def warm(request: Request):
+    """The page calls this when it opens and while someone uses it, so that Gemma is loaded (or
+    stays loaded) by the time a text is sent. Same access code as /api/analyze."""
+    body = await body_of(request, WarmIn)
+    G.check(client_ip(request), request.headers.get("x-access-code", "") or body.code)
+    if not W.error:
+        W.warm()
+    return health()
 
 
 @app.post("/api/auth")

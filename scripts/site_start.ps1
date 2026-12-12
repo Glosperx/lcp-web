@@ -2,9 +2,11 @@
 Starts the lcp-web site on this PC: Docker Desktop (if it is not running), a VRAM check (Gemma needs
 the card almost empty, otherwise WDDM silently spills it into shared memory and readings get ~2x
 slower), the container (docker compose up -d), a wait for /api/health, Tailscale Funnel on port 8000,
-then the GPU's speed from /api/health: the server reads a fixed prompt after loading (~1000
-tokens/s when the model is all in VRAM, ~500 when part of it was paged into shared memory). The
-amount of shared memory alone does not tell: ~200 MiB was already the slow state.
+then the GPU's speed: the server loads Gemma only when it is needed (LCP_GPU_IDLE_S), so the
+script asks for it (POST /api/warm), waits until /api/health says "gpu": "ready" and reads the
+speed of the fixed prompt the server reads after loading (~1000 tokens/s when the model is all in
+VRAM, ~500 when part of it was paged into shared memory). The amount of shared memory alone does
+not tell: ~200 MiB was already the slow state. The model is freed again after the idle time.
 
 Double-click scripts\site_start.cmd, or:  pwsh -File scripts\site_start.ps1 [-Yes]
   -Yes   do not stop when VRAM is too full (only warn)
@@ -76,7 +78,7 @@ if ($running) {
 Pop-Location
 
 # 3. Wait until the models are loaded
-Write-Host -NoNewline 'Astept serverul (incarcarea modelelor dureaza ~70 s)'
+Write-Host -NoNewline 'Astept serverul (incarcarea modelelor dureaza ~45 s)'
 $t0 = Get-Date
 do {
     $code = Get-Health
@@ -106,8 +108,22 @@ if ($fs -notmatch 'Funnel on' -or $fs -notmatch '127\.0\.0\.1:8000') {
 if ($fs -match 'Funnel on') { Write-Host 'Funnel pornit: https://lcp.tail6e4ef5.ts.net' }
 else { Write-Host 'Funnel nu a pornit. Verifica Tailscale (iconita din bara).' -ForegroundColor Red }
 
-# 5. Speed and VRAM after loading
-$shared = (Get-GpuMemory Shared | Where-Object App -eq 'vmwp' | Measure-Object MiB -Sum).Sum
+# 5. Speed and VRAM after loading Gemma (the server loads it on demand; /api/warm asks for it)
+$warm = curl.exe -s -o NUL -m 10 -w '%{http_code}' -X POST -H 'Content-Type: text/plain' -d '{}' 'http://127.0.0.1:8000/api/warm'
+if ($warm -eq '401') {
+    Write-Host 'Codul de acces e pornit, deci nu pot cere incarcarea modelului; viteza apare in /api/health dupa primul text.' -ForegroundColor Yellow
+} else {
+    Write-Host -NoNewline 'Incarc modelul pe placa (~15-45 s)'
+    $t0 = Get-Date
+    do {
+        try { $h = curl.exe -s -m 5 $healthUrl | ConvertFrom-Json } catch { $h = $null }
+        if ($h -and $h.gpu -eq 'ready') { break }
+        Write-Host -NoNewline '.'
+        Start-Sleep 3
+    } while (((Get-Date) - $t0).TotalSeconds -lt 180)
+    Write-Host ''
+}
+$shared =(Get-GpuMemory Shared | Where-Object App -eq 'vmwp' | Measure-Object MiB -Sum).Sum
 $dedicated = (Get-GpuMemory Dedicated | Where-Object App -eq 'vmwp' | Measure-Object MiB -Sum).Sum
 Write-Host "VRAM acum: $(Get-VramUsed) MiB; containerul: $dedicated MiB dedicati, $shared MiB shared."
 try { $h = curl.exe -s -m 5 $healthUrl | ConvertFrom-Json } catch { $h = $null }
@@ -118,4 +134,5 @@ if ($null -eq $h -or $null -eq $h.tok_s) {
 } else {
     Write-Host "Viteza: $($h.tok_s) tokeni/s la proba (normal ~1000)."
 }
+Write-Host 'Modelul se descarca de pe placa dupa 10 minute fara texte (LCP_GPU_IDLE_S in .env) si se reincarca la primul vizitator.'
 Write-Host 'Site pornit: https://lcp-web-static.vercel.app' -ForegroundColor Green

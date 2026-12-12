@@ -122,7 +122,11 @@ class Cancelled(Exception):
 
 class Pipeline:
     def __init__(self, artifacts=None, gpu_layers=None, flash_attn=None, n_ctx=None, n_batch=None,
-                 threads=None, margin=16, stanza_keep=0, preload_stanza=False, log=print):
+                 threads=None, margin=16, stanza_keep=0, preload_stanza=False, lazy_gpu=False,
+                 log=print):
+        """lazy_gpu: Gemma (llama.cpp, the only model on the GPU) is not loaded here but by
+        load_gpu(), and unload_gpu() frees it again; the encoders, stanza and the Gemma tokenizer
+        stay in memory. self.speed is then None until the first load."""
         t0 = time.perf_counter()
         self.fz = Fusion(artifacts) if artifacts else Fusion()
         rt_cfg = self.fz.params["b"].get("runtime", {})
@@ -142,9 +146,9 @@ class Pipeline:
         self.rt = R.LlamaRater(n_threads=threads, n_ctx=self.config["n_ctx"],
                                n_batch=self.config["n_batch"],
                                n_gpu_layers=self.config["n_gpu_layers"],
-                               flash_attn=self.config["flash_attn"])
+                               flash_attn=self.config["flash_attn"], load=not lazy_gpu)
         self.rt.reuse = True
-        self.load_seconds["gemma"] = time.perf_counter() - t
+        self.load_seconds["tokenizer" if lazy_gpu else "gemma"] = time.perf_counter() - t
         from transformers import AutoTokenizer
         self._fert_tok = AutoTokenizer.from_pretrained("xlm-roberta-base",
                                                        revision=data.XLMR_REVISION)
@@ -158,14 +162,40 @@ class Pipeline:
                 self._stanza_lru(lg)
             self.load_seconds["stanza"] = time.perf_counter() - t
         self.log = log
-        # Warm-up: page in the weights, one reading and one encoder pass (not timed).
+        self.speed = None
         t = time.perf_counter()
-        self.score_words("en", "The cat sat on the mat.", [(4, 7, "cat", "cat")])
-        self.load_seconds["warmup"] = time.perf_counter() - t
+        if lazy_gpu:
+            # Warm-up of the encoders only (one pass, not timed); Gemma's comes with load_gpu().
+            self.enc.embed("The cat sat on the mat.", [(4, 7)])
+            self.load_seconds["warmup"] = time.perf_counter() - t
+        else:
+            # Warm-up: page in the weights, one reading and one encoder pass (not timed).
+            self.score_words("en", "The cat sat on the mat.", [(4, 7, "cat", "cat")])
+            self.load_seconds["warmup"] = time.perf_counter() - t
+            t = time.perf_counter()
+            self.probe()
+            self.load_seconds["probe"] = time.perf_counter() - t
+        self.load_seconds["total"] = time.perf_counter() - t0
+
+    @property
+    def gpu_loaded(self):
+        return self.rt.loaded
+
+    def load_gpu(self):
+        """Loads Gemma if it is not loaded, then measures the GPU's speed (probe(), whose untimed
+        readings also page in the weights). Returns the seconds this took (0 if already loaded)."""
+        if self.rt.loaded:
+            return 0.0
+        t0 = time.perf_counter()
+        self.rt.load()
+        self.load_seconds["gemma"] = time.perf_counter() - t0
         t = time.perf_counter()
         self.probe()
         self.load_seconds["probe"] = time.perf_counter() - t
-        self.load_seconds["total"] = time.perf_counter() - t0
+        return time.perf_counter() - t0
+
+    def unload_gpu(self):
+        self.rt.unload()
 
     def probe(self, n=3, warm_s=0.5):
         """The GPU's speed on a fixed prompt, n readings without KV reuse: {"tok_s",

@@ -79,16 +79,21 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The interface is then served at http://localhost:8000. Loading the models takes about a minute,
+The interface is then served at http://localhost:8000. Loading the models takes under a minute,
 during which `/api/health` returns 503.
+
+The GPU is used only while someone uses the site. The language model (Gemma, about 7.4 GB of GPU
+memory) is loaded when the page is opened or a text arrives, which takes about 45 seconds, and is
+freed after 10 minutes without texts. A text sent while it loads waits, and the page says so. The
+other models run on the CPU and stay loaded. `LCP_GPU_IDLE_S` in `.env` sets the idle time in
+seconds; 0 loads the model at start and keeps it loaded.
 
 To build the image yourself instead of pulling it, run `docker compose build` (`docker/Dockerfile.cuda`,
 about 40 minutes, most of it compiling llama.cpp).
 
-The model occupies about 7.4 GB of GPU memory. On Windows, if other applications leave too little
-free memory, the driver moves part of the model into system memory and analysis becomes two to
-three times slower. This shows up in `/api/health` as a low `tok_s` value; around 1000 is normal on
-an RTX 2070 SUPER.
+On Windows, if other applications leave too little free GPU memory when the model loads, the
+driver moves part of it into system memory and analysis becomes two to three times slower. This
+shows up in `/api/health` as a low `tok_s` value; around 1000 is normal on an RTX 2070 SUPER.
 
 ## API
 
@@ -96,7 +101,8 @@ an RTX 2070 SUPER.
 |-----------------------|-------------------------------------------------------------------|
 | `GET /api/languages`  | Supported languages and text length limits                        |
 | `POST /api/analyze`   | Takes `{"lang": "en", "text": "..."}` and streams results as NDJSON, one line per completed sentence |
-| `GET /api/health`     | Returns 503 while the models load, then reports GPU throughput    |
+| `GET /api/health`     | Returns 503 while the models load, then whether the GPU model is loaded (`gpu`: idle, loading or ready) and, when it is, GPU throughput. Never loads anything |
+| `POST /api/warm`      | Loads the GPU model if it is idle and keeps it loaded; called by the page. Answers as `/api/health` |
 | `POST /api/auth`      | Verifies the access code, when one is configured in `.env`        |
 
 Texts may be up to 20,000 characters long. Up to six texts are processed concurrently, and they

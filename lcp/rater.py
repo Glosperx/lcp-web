@@ -57,11 +57,13 @@ def chat_kwargs(tok):
 
 class LlamaRater(signal_b.Rater):
     def __init__(self, n_threads=None, n_ctx=4096, n_batch=512, n_gpu_layers=0, path=None,
-                 flash_attn=False, use_mmap=True, verbose=False, **llama_kw):
+                 flash_attn=False, use_mmap=True, verbose=False, load=True, **llama_kw):
         """n_gpu_layers: layers offloaded to the GPU (0 = none; more than the model has = all,
         output layer included). flash_attn and use_mmap=False are passed to llama.cpp only when
         set, so the defaults are those of llama-cpp-python, as in stage 1; so is every extra
-        keyword of llama_cpp.Llama (op_offload, type_k, type_v, swa_full...)."""
+        keyword of llama_cpp.Llama (op_offload, type_k, type_v, swa_full...).
+        load=False keeps only the tokenizer (CPU); the model is loaded by load() and freed by
+        unload(), so that it holds the GPU only while it is needed."""
         # signal_b.Rater.__init__ loads MLX or transformers; only its attributes are rebuilt here.
         import llama_cpp
         self.llama_cpp = llama_cpp
@@ -74,17 +76,41 @@ class LlamaRater(signal_b.Rater):
             llama_kw["flash_attn"] = True
         if not use_mmap:
             llama_kw["use_mmap"] = False
-        t0 = time.perf_counter()
-        self.llm = llama_cpp.Llama(model_path=path or gguf_path(), n_ctx=n_ctx, n_batch=n_batch,
-                                   n_ubatch=n_batch, n_threads=n_threads,
-                                   n_threads_batch=n_threads, n_gpu_layers=n_gpu_layers,
-                                   logits_all=False, verbose=verbose, **llama_kw)
-        self.load_seconds = time.perf_counter() - t0
-        self.n_vocab = self.llm.n_vocab()
+        self._llama_args = dict(model_path=path, n_ctx=n_ctx, n_batch=n_batch, n_ubatch=n_batch,
+                                n_threads=n_threads, n_threads_batch=n_threads,
+                                n_gpu_layers=n_gpu_layers, logits_all=False, verbose=verbose,
+                                **llama_kw)
+        self.llm = None
+        self.load_seconds = None
         self.reuse = False
         self.refused = 0               # partial KV removals llama.cpp refused (reuse mode)
         self._prev = []
         self.last = (0, 0)             # (prompt tokens, tokens evaluated) of the last reading
+        if load:
+            self.load()
+
+    @property
+    def loaded(self):
+        return self.llm is not None
+
+    def load(self):
+        if self.llm is not None:
+            return
+        args = dict(self._llama_args)
+        args["model_path"] = args["model_path"] or gguf_path()
+        t0 = time.perf_counter()
+        self.llm = self.llama_cpp.Llama(**args)
+        self.load_seconds = time.perf_counter() - t0
+        self.n_vocab = self.llm.n_vocab()
+        self._prev = []
+
+    def unload(self):
+        """Frees the model and its context (GPU memory); load() brings them back."""
+        if self.llm is None:
+            return
+        llm, self.llm = self.llm, None
+        self._prev = []
+        llm.close()
 
     def prompt_ids(self, content):
         return self.tok.apply_chat_template([{"role": "user", "content": content}],
@@ -93,6 +119,8 @@ class LlamaRater(signal_b.Rater):
 
     def logits(self, ids):
         ids = list(ids)
+        if self.llm is None:
+            raise RuntimeError("the llama.cpp model is not loaded")
         if len(ids) >= self.llm.n_ctx():
             raise ValueError(f"prompt of {len(ids)} tokens does not fit n_ctx={self.llm.n_ctx()}")
         k = 0
