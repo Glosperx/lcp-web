@@ -10,9 +10,12 @@
 // once per text (cpMap), otherwise every emoji would shift what follows it.
 "use strict";
 (() => {
+// Served by server.py (any host: localhost, a LAN address, a tailnet name) the page talks to the
+// server that served it. Only the static copy on Vercel, or a file opened from disk, has no API of
+// its own and uses the public address below.
 const PUBLIC_API = "https://lcp.tail6e4ef5.ts.net";
-const API = /^(localhost|127\.0\.0\.1|lcp\.tail6e4ef5\.ts\.net)$/.test(location.hostname)
-  && location.protocol.startsWith("http") ? "" : PUBLIC_API;
+const API = location.protocol.startsWith("http") && !location.hostname.endsWith(".vercel.app")
+  ? "" : PUBLIC_API;
 
 // ------------------------------------------------------------------------------ storage
 const store = {

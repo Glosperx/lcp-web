@@ -80,7 +80,24 @@ docker compose up -d
 ```
 
 The interface is then served at http://localhost:8000. Loading the models takes under a minute,
-during which `/api/health` returns 503.
+during which `/api/health` returns 503. The same steps work on any machine that meets the
+requirements above: the page uses the API of the server that serves it, whatever its address.
+
+Everything that differs between machines is set in `.env` (each setting is explained in
+`.env.example`), so the code stays the same everywhere:
+
+- `LCP_BIND`, `LCP_PORT`: by default the site listens on 127.0.0.1:8000, this machine only. To
+  reach it from the internet, put a tunnel in front of it (for example `tailscale funnel --bg
+  8000`). `LCP_BIND=0.0.0.0` opens it to the network directly; then set `LCP_TRUST_PROXY=0`, so
+  that visitors cannot fake their address in `X-Forwarded-For`.
+- `LCP_GPU_LAYERS`: by default all of Gemma is on the GPU, which needs about 7.4 GB free. On a
+  smaller card, fewer layers fit and the rest runs on the CPU, several times slower.
+- `LCP_SLOW_TOK_S`: the speed below which the page says the server is slower than usual. The
+  default suits an RTX 2070 SUPER; on another card, read `tok_s` in `/api/health` once and set
+  about 70% of it.
+- `LCP_CORS_ORIGINS`, `LCP_CORS_REGEX`: only for a copy of `static/` hosted on another site (such
+  as Vercel) that calls this server. Such a copy calls the address in `PUBLIC_API` at the top of
+  `static/app.js`.
 
 The GPU is used only while someone uses the site. The language model (Gemma, about 7.4 GB of GPU
 memory) is loaded when the page is opened or a text arrives, which takes about 45 seconds, and is
@@ -112,5 +129,7 @@ Submitted texts are not logged.
 ## Deployment
 
 The front end is a static site hosted on Vercel from `static/`. The API runs on a single
-workstation GPU and is exposed through Tailscale Funnel. `scripts/site_start.cmd` and
-`scripts/site_stop.cmd` start and stop the service on that machine.
+workstation GPU and is exposed through Tailscale Funnel, which also serves the same page. On
+Windows, `scripts/site_start.cmd` and `scripts/site_stop.cmd` start and stop the service with
+checks (free GPU memory, health, Funnel when Tailscale is installed, GPU speed); elsewhere,
+`docker compose up -d` and `docker compose stop` do the same.

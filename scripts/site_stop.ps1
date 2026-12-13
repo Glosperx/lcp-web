@@ -30,4 +30,4 @@ if (Test-Engine) {
 
 Write-Host "VRAM acum: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
 Write-Host 'Site oprit. Nu porneste singur nici la restart; ca sa-l pornesti: site_start.' -ForegroundColor Green
-Write-Host 'UptimeRobot iti trimite mail "Down"; daca nu vrei mailul, pune monitorul pe Pause in dashboard.'
+Write-Host 'Daca ai un monitor de uptime (UptimeRobot), iti trimite mail "Down"; ca sa nu-l primesti, pune monitorul pe Pause.'

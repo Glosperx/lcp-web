@@ -46,16 +46,21 @@ LCP_GPU_IDLE_S=0 loads Gemma at start and keeps it, as before.
 Access: with LCP_ACCESS_CODE set, /api/languages and /api/analyze need the header X-Access-Code
 (/api/analyze also takes it as "code" in the JSON body, so the page's POST needs no preflight);
 10 wrong codes from one address in 10 minutes block it for the rest of the window. /api/health
-stays open. CORS: LCP_CORS_ORIGINS (comma-separated) and LCP_CORS_REGEX (Vercel previews).
-The visitor's address is the last entry of X-Forwarded-For, set by Tailscale Funnel; the port is
-bound to 127.0.0.1 (docker-compose.yml), so nothing else can reach the server.
+stays open. CORS: LCP_CORS_ORIGINS (comma-separated) and LCP_CORS_REGEX, for a copy of the page
+hosted elsewhere (Vercel); the page served by this server needs neither.
+The visitor's address: with LCP_TRUST_PROXY=1 (default) the last entry of X-Forwarded-For, which a
+proxy on the same machine sets (Tailscale Funnel, with the port bound to 127.0.0.1 in
+docker-compose.yml, so nothing else can reach the server); with LCP_TRUST_PROXY=0, when the port
+is reachable directly, the address of the connection, since a client can write any header.
 
-  docker compose up -d          (docker-compose.yml, secrets in .env)
+  docker compose up -d          (docker-compose.yml, settings and secrets in .env)
 Environment: LCP_STANZA_KEEP (stanza pipelines kept in memory, least recently used dropped; default
 0 = all nine; the container then uses ~4.2 GB after loading, ~7.4 GB after some use),
 LCP_ACTIVE_MAX (6), LCP_QUEUE_MAX (16),
-LCP_PER_IP_MAX (2), LCP_ACCESS_CODE, LCP_CORS_ORIGINS, LCP_CORS_REGEX, LCP_PROBE_IDLE_S (600),
-LCP_SLOW_TOK_S (700), LCP_GPU_IDLE_S (600).
+LCP_PER_IP_MAX (2), LCP_ACCESS_CODE, LCP_CORS_ORIGINS, LCP_CORS_REGEX, LCP_TRUST_PROXY (1),
+LCP_PROBE_IDLE_S (600), LCP_SLOW_TOK_S (700), LCP_GPU_IDLE_S (600), LCP_GPU_LAYERS (Gemma's layers
+on the GPU; default from artifacts/params.json, 49 = all, which needs ~7.4 GB free; fewer run the
+rest on the CPU, slower).
 """
 import asyncio
 import collections
@@ -87,12 +92,13 @@ PROBE_IDLE_S = float(os.environ.get("LCP_PROBE_IDLE_S", "600"))
 SLOW_TOK_S = float(os.environ.get("LCP_SLOW_TOK_S", "700"))
 GPU_IDLE_S = float(os.environ.get("LCP_GPU_IDLE_S", "600"))
 GPU_LOAD_EST_S = 45.0                          # shown before the first load is measured
+GPU_LAYERS = int(os.environ["LCP_GPU_LAYERS"]) if os.environ.get("LCP_GPU_LAYERS") else None
+TRUST_PROXY = os.environ.get("LCP_TRUST_PROXY", "1") != "0"
+# Other sites allowed to call the API from a browser (set in .env; the page served here is the
+# same origin and needs none of this). LCP_CORS_REGEX, e.g. for Vercel's preview deployments.
 CORS_ORIGINS = [o.strip() for o in os.environ.get(
-    "LCP_CORS_ORIGINS", "https://lcp-web-static.vercel.app,https://lcp.tail6e4ef5.ts.net,"
-    "http://localhost:8000,http://127.0.0.1:8000"
-).split(",") if o.strip()]
-# Vercel's preview deployments of the project: lcp-web-static-<hash>-<team>.vercel.app
-CORS_REGEX = os.environ.get("LCP_CORS_REGEX", r"https://lcp-web-static(-[a-z0-9-]+)?\.vercel\.app")
+    "LCP_CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",") if o.strip()]
+CORS_REGEX = os.environ.get("LCP_CORS_REGEX") or None
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 log = logging.getLogger("lcp")
 
@@ -199,6 +205,7 @@ class Worker:
     def _run(self):
         try:
             self.pipeline = Pipeline(
+                gpu_layers=GPU_LAYERS,
                 stanza_keep=int(os.environ.get("LCP_STANZA_KEEP", "0")),
                 preload_stanza=os.environ.get("LCP_PRELOAD_STANZA", "1") == "1",
                 lazy_gpu=GPU_IDLE_S > 0)
@@ -364,12 +371,16 @@ async def body_of(request, model):
 
 
 def client_ip(request):
-    """The visitor's address. The port is bound to 127.0.0.1, so every request comes through the
-    tunnel on this machine (Tailscale Funnel), which puts the visitor's address last in
-    X-Forwarded-For; earlier entries could be sent by the client and are ignored."""
-    xff = request.headers.get("x-forwarded-for", "")
-    parts = [x.strip() for x in xff.split(",") if x.strip()]
-    return parts[-1] if parts else (request.client.host if request.client else "?")
+    """The visitor's address. Behind a proxy on this machine (LCP_TRUST_PROXY=1: Tailscale Funnel,
+    the port bound to 127.0.0.1) every request comes through it, and it puts the visitor's address
+    last in X-Forwarded-For; earlier entries could be sent by the client and are ignored. With the
+    port reachable directly (LCP_TRUST_PROXY=0) the header is ignored altogether."""
+    if TRUST_PROXY:
+        xff = request.headers.get("x-forwarded-for", "")
+        parts = [x.strip() for x in xff.split(",") if x.strip()]
+        if parts:
+            return parts[-1]
+    return request.client.host if request.client else "?"
 
 
 class Gate:
